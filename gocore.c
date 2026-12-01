@@ -28,6 +28,9 @@
  *   GO_BOOKADD( hGame, nWinner [, nMoves ] ) -> nCounted  (learn from a game)
  *   GO_BOOKMOVES( hGame )             -> { { nX, nY, nGames, nWins }, ... }
  *   GO_BOOKSAVE( cFile ), GO_BOOKLOAD( cFile ) -> lOk, GO_BOOKSIZE(), GO_BOOKCLEAR()
+ *   GO_FEATURES( hGame [, nSym, lBytes ] ) -> the input planes of a network
+ *   GO_NFEATURES(), GO_MOVEINDEX( nSize, nX, nY [, nSym ] ) -> 0 .. N*N
+ *   GO_SETPOLICY( aPredictor | NIL [, nWeight, nDepth ] ), GO_POLICY( hGame ) -> aProbs
  *   GO_SEED( n )
  *
  * Copyright 2026 Srdjan Dragojlovic. License: the Harbour license (GPL 2 or
@@ -830,6 +833,119 @@ static int board_stones( const GOBOARD * b )
    return b->n * b->n - b->nEmpty;
 }
 
+/* ------------------------------------------------------------ features
+
+   The position as input planes for a neural network, from the side of the
+   player to move, each plane N x N row by row (the points in symmetry s):
+     0 own stones          1 the opponent's stones   2 empty
+     3 own groups with one liberty      4 the opponent's with one
+     5 own groups with two liberties    6 the opponent's with two
+     7 the last move       8 legal moves (not into an own eye)
+     9 ones (the board) */
+
+#define GO_NFEAT   10
+
+/* the real liberties of a group, counted up to 3 */
+static int group_libs3( const GOBOARD * b, int g )
+{
+   int libs[ 3 ], n = 0, s = g, d, i;
+
+   do
+   {
+      for( d = 0; d < 4; d++ )
+      {
+         int q = s + s_dir[ d ];
+         if( b->c[ q ] == EMPTY )
+         {
+            for( i = 0; i < n && libs[ i ] != q; i++ ) {}
+            if( i == n )
+            {
+               libs[ n++ ] = q;
+               if( n == 3 )
+                  return 3;
+            }
+         }
+      }
+      s = b->next[ s ];
+   }
+   while( s != g );
+   return n;
+}
+
+static int sym_index( int n, int p, int s )
+{
+   int q = sym_point( n, p, s );
+
+   return ( q / GO_W - 1 ) * n + ( q % GO_W - 1 );
+}
+
+/* f: GO_NFEAT * n * n, filled here */
+static void go_features( const GOBOARD * b, int s, float * f )
+{
+   int n = b->n, nn = n * n, x, y, color = b->toMove, opp = OPP( color );
+   unsigned char libs[ GO_AREA ];
+
+   memset( f, 0, sizeof( float ) * GO_NFEAT * nn );
+   memset( libs, 0, sizeof( libs ) );
+   for( y = 0; y < n; y++ )
+      for( x = 0; x < n; x++ )
+      {
+         int p = PT( b, x, y ), c = b->c[ p ], k = sym_index( n, p, s );
+
+         f[ 9 * nn + k ] = 1;
+         if( c == EMPTY )
+         {
+            f[ 2 * nn + k ] = 1;
+            if( board_legal( b, p, color ) && ! board_eye( b, p, color ) )
+               f[ 8 * nn + k ] = 1;
+         }
+         else
+         {
+            int h = b->head[ p ], own = c == color, l;
+            f[ ( own ? 0 : 1 ) * nn + k ] = 1;
+            if( ! libs[ h ] )
+               libs[ h ] = ( unsigned char ) group_libs3( b, h );
+            l = libs[ h ];
+            if( l == 1 )
+               f[ ( own ? 3 : 4 ) * nn + k ] = 1;
+            else if( l == 2 )
+               f[ ( own ? 5 : 6 ) * nn + k ] = 1;
+         }
+      }
+   if( b->last > 0 )
+      f[ 7 * nn + sym_index( n, b->last, s ) ] = 1;
+   HB_SYMBOL_UNUSED( opp );
+}
+
+/* ------------------------------------------------------------ the policy
+
+   A neural network (or anything) that gives each move a probability: a C
+   function, set by GO_SETPOLICY() from an array { pFunc, pCtx, xKeep, nIn,
+   nOut } (hbnn: NN_PREDICTOR( hModel )). The search uses the probabilities
+   as a prior of the moves of every new node. */
+
+typedef int ( * GO_PREDFUNC )( void * pCtx, const float * x, int nRows, float * out );
+
+static GO_PREDFUNC s_polFunc = NULL;
+static void *      s_polCtx = NULL;
+static PHB_ITEM    s_polKeep = NULL;
+static int         s_polIn = 0, s_polOut = 0;
+static float       s_polEq = 40.0f;
+static int         s_polDepth = 2;
+
+/* the probabilities of the moves of b (index y * n + x, pass n * n) in
+   out; 0 when there is no policy for this board */
+static int policy_eval( const GOBOARD * b, float * out )
+{
+   float f[ GO_NFEAT * GO_MAXN * GO_MAXN ];
+   int n = b->n;
+
+   if( ! s_polFunc || s_polIn != GO_NFEAT * n * n || s_polOut != n * n + 1 )
+      return 0;
+   go_features( b, 0, f );
+   return s_polFunc( s_polCtx, f, 1, out ) == s_polOut;
+}
+
 /* ------------------------------------------------------------ the tree */
 
 typedef struct
@@ -892,12 +1008,13 @@ static int game_superko( const GOGAME * g, const GOBOARD * b, int p )
 }
 
 /* children of a node: the legal moves (no own eyes) and pass, with priors */
-static void tree_expand( GOGAME * g, int ni, const GOBOARD * b, int isRoot )
+static void tree_expand( GOGAME * g, int ni, const GOBOARD * b, int isRoot, int depth )
 {
    int color = b->toMove, i, k, first = -1, cnt = 0;
 
    HB_U64 bookPos = 0;
-   int bookSym = 0;
+   int bookSym = 0, havePol;
+   float pol[ GO_MAXN * GO_MAXN + 1 ], polMax = 0;
 
    if( g->nNodes + b->nEmpty + 1 > GO_MAXNODES )
       return;                    /* the tree is full: the leaf stays a leaf */
@@ -907,6 +1024,13 @@ static void tree_expand( GOGAME * g, int ni, const GOBOARD * b, int isRoot )
       bookPos = book_canon( b, syms, &nSyms );
       bookSym = syms[ 0 ];
    }
+   /* the network near the root only: deeper, a call costs more playouts
+      than its advice is worth */
+   havePol = depth <= s_polDepth && policy_eval( b, pol );
+   if( havePol )
+      for( i = 0; i <= b->n * b->n; i++ )
+         if( pol[ i ] > polMax )
+            polMax = pol[ i ];
    for( i = 0; i <= b->nEmpty; i++ )
    {
       int p = i < b->nEmpty ? b->empty[ i ] : GO_PASS;
@@ -1000,6 +1124,15 @@ static void tree_expand( GOGAME * g, int ni, const GOBOARD * b, int isRoot )
          first = k;
       g->nodes[ k ].visits = pn;
       g->nodes[ k ].wins = pw * pn;
+      if( havePol && polMax > 0 )
+      {
+         /* the network's choice: the best move as 9 wins of 10, the moves
+            it does not believe in as 3 of 10 */
+         int idx = p == GO_PASS ? b->n * b->n : ( p / GO_W - 1 ) * b->n + ( p % GO_W - 1 );
+         float r = ( float ) sqrt( pol[ idx ] / polMax );
+         g->nodes[ k ].visits += s_polEq;
+         g->nodes[ k ].wins += s_polEq * ( 0.3f + 0.6f * r );
+      }
       if( bookPos )
       {
          GOBOOKE * e = book_find( book_key( bookPos, sym_point( b->n, p, bookSym ) ), 0 );
@@ -1069,7 +1202,7 @@ static void tree_simulate( GOGAME * g )
          break;
    }
    if( ni >= 0 && g->nodes[ ni ].first < 0 && g->nodes[ ni ].real >= EXPAND_AT && b.passes < 2 )
-      tree_expand( g, ni, &b, 0 );
+      tree_expand( g, ni, &b, 0, np - 1 );
    if( b.passes >= 2 )
       b.passes = 0;              /* both passed in the tree: settle it by a playout */
    score = playout( &b, amaf );
@@ -1140,7 +1273,7 @@ static void game_tree_reset( GOGAME * g )
    g->nNodes = 0;
    g->playouts = 0;
    g->root = tree_new_node( g, GO_PASS );
-   tree_expand( g, g->root, &g->board, 1 );
+   tree_expand( g, g->root, &g->board, 1, 0 );
 }
 
 static int game_play( GOGAME * g, int p )
@@ -1370,6 +1503,102 @@ HB_FUNC( GO_BOOKLOAD )
    hb_retl( ok );
 }
 
+/* GO_FEATURES( hGame [, nSym [, lBytes ] ] ) -> the input planes of the
+   position (float32, or bytes 0 / 1 with lBytes) in symmetry nSym 0..7 */
+HB_FUNC( GO_FEATURES )
+{
+   GOGAME * g = go_param( 1 );
+
+   if( g )
+   {
+      int n = g->board.n, cnt = GO_NFEAT * n * n, i;
+      float * f = ( float * ) hb_xgrab( sizeof( float ) * cnt );
+
+      go_features( &g->board, hb_parni( 2 ) & 7, f );
+      if( hb_parl( 3 ) )
+      {
+         char * c = ( char * ) hb_xgrab( cnt + 1 );
+         for( i = 0; i < cnt; i++ )
+            c[ i ] = ( char ) ( f[ i ] > 0.5f );
+         hb_retclen_buffer( c, cnt );
+      }
+      else
+         hb_retclen( ( const char * ) f, sizeof( float ) * cnt );
+      hb_xfree( f );
+   }
+}
+
+HB_FUNC( GO_NFEATURES )
+{
+   hb_retni( GO_NFEAT );
+}
+
+/* GO_MOVEINDEX( nSize, nX, nY [, nSym ] ) -> 0 .. N*N - 1, the pass N*N:
+   the output of a policy network for the move */
+HB_FUNC( GO_MOVEINDEX )
+{
+   int n = hb_parni( 1 ), x = hb_parni( 2 ), y = hb_parni( 3 );
+
+   if( x == 0 || n < 1 || n > GO_MAXN || x > n || y < 1 || y > n )
+      hb_retni( n * n );
+   else
+      hb_retni( sym_index( n, PT( NULL, x - 1, y - 1 ), hb_parni( 4 ) & 7 ) );
+}
+
+/* GO_SETPOLICY( aPredictor | NIL [, nWeight, nDepth ] ): the network the
+   search asks for the new nodes down to nDepth moves from the root (2)
+   (hbnn: NN_PREDICTOR( hModel )); nWeight: how many playouts its opinion
+   is worth (40) */
+HB_FUNC( GO_SETPOLICY )
+{
+   PHB_ITEM a = hb_param( 1, HB_IT_ARRAY );
+
+   if( s_polKeep )
+   {
+      hb_itemRelease( s_polKeep );
+      s_polKeep = NULL;
+   }
+   s_polFunc = NULL;
+   s_polCtx = NULL;
+   s_polIn = s_polOut = 0;
+   if( a && hb_arrayLen( a ) >= 5 && hb_arrayGetPtr( a, 1 ) )
+   {
+      s_polFunc = ( GO_PREDFUNC ) hb_arrayGetPtr( a, 1 );
+      s_polCtx = hb_arrayGetPtr( a, 2 );
+      s_polKeep = hb_itemNew( a );
+      s_polIn = hb_arrayGetNI( a, 4 );
+      s_polOut = hb_arrayGetNI( a, 5 );
+   }
+   if( HB_ISNUM( 2 ) )
+      s_polEq = ( float ) hb_parnd( 2 );
+   if( HB_ISNUM( 3 ) )
+      s_polDepth = hb_parni( 3 );
+   hb_retl( s_polFunc != NULL );
+}
+
+/* GO_POLICY( hGame ) -> { p1, ..., pN*N, pPass } the network's view of the
+   position, NIL without a policy for this board */
+HB_FUNC( GO_POLICY )
+{
+   GOGAME * g = go_param( 1 );
+
+   if( g )
+   {
+      float out[ GO_MAXN * GO_MAXN + 1 ];
+      int i, n = g->board.n;
+
+      if( policy_eval( &g->board, out ) )
+      {
+         PHB_ITEM a = hb_itemArrayNew( n * n + 1 );
+         for( i = 0; i <= n * n; i++ )
+            hb_arraySetND( a, i + 1, out[ i ] );
+         hb_itemReturnRelease( a );
+      }
+      else
+         hb_ret();
+   }
+}
+
 HB_FUNC( GO_SEED )
 {
    s_rnd = ( HB_U64 ) hb_parnint( 1 ) * 0x9E3779B97F4A7C15ULL + 1;
@@ -1514,12 +1743,14 @@ HB_FUNC( GO_THINK )
                tree_simulate( g );
          }
          while( hb_dateMilliSeconds() < tEnd );
+         /* the move searched most: real simulations, not the priors (a
+            move the book knows as lost has many prior visits) */
          for( i = 0; i < g->nodes[ g->root ].nChild; i++ )
          {
             GONODE * c = &g->nodes[ g->nodes[ g->root ].first + i ];
-            if( c->visits > bv )
+            if( ( float ) c->real > bv )
             {
-               bv = c->visits;
+               bv = ( float ) c->real;
                best = g->nodes[ g->root ].first + i;
             }
          }
@@ -1532,7 +1763,7 @@ HB_FUNC( GO_THINK )
          hb_arraySetNI( a, 2, p ? p % GO_W : 0 );
          hb_arraySetNI( a, 3, p ? p / GO_W : 0 );
          hb_arraySetND( a, 4, c->visits > 0 ? c->wins / c->visits : 0.5 );
-         hb_arraySetNI( a, 5, ( int ) c->visits );
+         hb_arraySetNI( a, 5, c->real );
       }
       else
       {

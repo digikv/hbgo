@@ -68,7 +68,7 @@ cd hbgo && hbmk2 hbgo.hbp && cd ..
 hbmk2 mygame.prg hbgo/hbgo.hbc
 ```
 
-Tested with Harbour 3.2 on Windows (MinGW) and Linux (gcc 64-bit).
+Tested with Harbour 3.2 on Windows (MSVC 64-bit, MinGW) and Linux (gcc 64-bit).
 
 ## Functions
 
@@ -99,6 +99,10 @@ a pass. Colors: 1 black, 2 white.
 | `GO_BOOKMOVES( h )` | `{ { nX, nY, nGames, nWins }, ... }` known in the position |
 | `GO_BOOKLOAD( cFile )`, `GO_BOOKSAVE( cFile )`, `GO_BOOKSIZE()`, `GO_BOOKCLEAR()` | |
 | `GO_SETUP( cOption [, lValue ] )` | `"patterns"`, `"book"`: on (`.T.`) or off |
+| `GO_SETPOLICY( aPredictor \| NIL [, nWeight, nDepth ] )` | a policy network the search asks for new nodes down to `nDepth` moves from the root (default 2) (`NN_PREDICTOR()` of hbnn) |
+| `GO_POLICY( h )` | the network's probabilities of the moves, `N*N + 1` (the last one: pass) |
+| `GO_FEATURES( h [, nSym, lBytes ] )` | the position as input planes of a network (float32 or bytes) in one of 8 symmetries |
+| `GO_NFEATURES()`, `GO_MOVEINDEX( nSize, nX, nY [, nSym ] )` | the number of planes (10); the output of a move (0 .. N*N, pass N*N) |
 | `GO_SEED( n )` | the random numbers |
 | `GO_CHECK( h )` | checks the engine's liberty counts against a recount (for tests) |
 
@@ -119,10 +123,60 @@ The tests use [hbcheck](https://github.com/digikv/hbcheck). They cover:
 
 `match` plays the engine against itself with and without patterns.
 
+## A policy network
+
+A neural network can tell the search which moves are worth looking at, the way AlphaGo
+did. hbgo does not depend on a network library. It takes any C function through
+`GO_SETPOLICY()`, and [hbnn](https://github.com/digikv/hbnn) gives one:
+
+```harbour
+GO_SETPOLICY( NN_PREDICTOR( NN_LOAD( "policy9.nn" ) ) )
+```
+
+The network sees the position as 10 planes from the side to move:
+
+- own stones, the opponent's stones, and empty points;
+- groups with one and with two liberties, for each side;
+- the last move;
+- the legal moves;
+- the board.
+
+Its outputs are the moves and pass. For every new node near the root (by default down to 2 moves deep), the search adds the
+network's opinion as a prior: by default worth 40 playouts. The best move counts as 9 wins
+of 10, and moves the network does not believe in count as 3 of 10.
+
+`tools/gonet.prg` (hbgo + hbnn) makes one from SGF games of strong players:
+
+```
+gonet data D:\cgos\9x9 go9 2500          positions of games with both ratings 2500+
+gonet train go9 policy9.nn 2 24 3        2 epochs, 24 filters, 3 convolution layers
+gonet match policy9.nn 20 300            with the network against without
+gonet show policy9.nn E5 C3              the network's view of a position
+```
+
+**Results** (9x9, 0.3 s a move, MSVC 64-bit). The data were 9 292 games of the
+[CGOS](http://www.yss-aya.com/cgos/) server from October 2026, with both players rated 2500+.
+They gave 541 196 positions, each in one of 8 symmetries. The network has 26 016
+parameters: 3 convolution layers with 24 filters.
+
+| network | learned | the strong move first | won against no network |
+|---|---|---|---|
+| 150 000 positions, 2 epochs | 10 min | 35.4 % | 12 of 20 (60 %) asked everywhere, 22 of 30 (73 %) down to depth 2, 16 of 30 (53 %) down to depth 3 |
+| 514 000 positions, 3 epochs | 83 min | 43.2 % | 23 of 30 (77 %) down to depth 2, 24 of 30 (80 %) down to depth 3 |
+
+The second network is in `nets/policy9.nn` (9x9; it needs hbnn):
+
+```harbour
+GO_SETPOLICY( NN_PREDICTOR( NN_LOAD( "hbgo/nets/policy9.nn" ) ) )
+```
+
+A call of the network takes about 0.6 ms, the time of about 12 playouts. Asked at
+every node, it halves the search. Near the root its advice is worth that price.
+
 ## Plans
 
+- A value network (who is winning) beside the policy.
 - Pattern weights learned from master games.
-- A neural network as the guide of the search (the AlphaGo way), with the hbnn library.
 
 ## License
 

@@ -222,3 +222,39 @@ PROCEDURE Test_Book_Steers()
    ASSERT !( a[ 2 ] == 5 .AND. a[ 3 ] == 5 ) MESSAGE "not tengen"
    GO_BOOKCLEAR()
 RETURN
+
+PROCEDURE Test_Features()
+   LOCAL h := GO_NEW( 9 ), c, s, nn := 81, k
+   ASSERT GO_NFEATURES() IS 10
+   /* black E5 (5,5), white C3 (3,7): black to move */
+   ASSERT Moves( h, "5,5 3,7" )
+   c := GO_FEATURES( h, 0, .T. )
+   ASSERT Len( c ) IS 10 * nn
+   ASSERT Len( GO_FEATURES( h ) ) IS 10 * nn * 4 MESSAGE "float32"
+   k := GO_MOVEINDEX( 9, 5, 5 ) + 1
+   ASSERT SubStr( c, k, 1 ) IS Chr( 1 ) MESSAGE "own stone (black to move)"
+   k := GO_MOVEINDEX( 9, 3, 7 ) + 1
+   ASSERT SubStr( c, nn + k, 1 ) IS Chr( 1 ) MESSAGE "the opponent's stone"
+   ASSERT SubStr( c, 7 * nn + k, 1 ) IS Chr( 1 ) MESSAGE "the last move"
+   ASSERT SubStr( c, 8 * nn + k, 1 ) IS Chr( 0 ) MESSAGE "occupied: not legal"
+   ASSERT SubStr( c, 9 * nn + 1, nn ) IS Replicate( Chr( 1 ), nn )
+   /* every symmetry: the stones where GO_MOVEINDEX says */
+   FOR s := 0 TO 7
+      c := GO_FEATURES( h, s, .T. )
+      ASSERT SubStr( c, GO_MOVEINDEX( 9, 5, 5, s ) + 1, 1 ) IS Chr( 1 )
+      ASSERT SubStr( c, nn + GO_MOVEINDEX( 9, 3, 7, s ) + 1, 1 ) IS Chr( 1 )
+      ASSERT Len( StrTran( SubStr( c, 1, 2 * nn ), Chr( 0 ) ) ) IS 2 MESSAGE "two stones in sym " + hb_ntos( s )
+   NEXT
+   ASSERT GO_MOVEINDEX( 9, 0, 0 ) IS 81 MESSAGE "pass"
+   ASSERT GO_MOVEINDEX( 9, 1, 1, 1 ) IS 8 MESSAGE "mirrored: the top right corner"
+   /* white C3 loses liberties: two left, then one */
+   ASSERT Moves( h, "3,6 9,9 2,7" )
+   c := GO_FEATURES( h, 0, .T. )
+   ASSERT SubStr( c, 5 * nn + GO_MOVEINDEX( 9, 3, 7 ) + 1, 1 ) IS Chr( 1 ) MESSAGE "own group with two liberties (white to move)"
+   ASSERT Moves( h, "9,8 4,7" )
+   c := GO_FEATURES( h, 0, .T. )
+   ASSERT SubStr( c, 3 * nn + GO_MOVEINDEX( 9, 3, 7 ) + 1, 1 ) IS Chr( 1 ) MESSAGE "own group in atari"
+   ASSERT SubStr( c, 5 * nn + GO_MOVEINDEX( 9, 3, 7 ) + 1, 1 ) IS Chr( 0 )
+   ASSERT GO_POLICY( h ) IS NIL MESSAGE "no network"
+   ASSERT ! GO_SETPOLICY( NIL )
+RETURN
