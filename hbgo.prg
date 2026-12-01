@@ -139,6 +139,33 @@ RETURN c + ")" + hb_eol()
 FUNCTION GO_SGFSAVE( hGame, cFile, hProps )
 RETURN hb_MemoWrit( cFile, GO_SGFTEXT( hGame, hProps ) )
 
+/* GO_GAMESAVE( hGame [, cDir, hProps ] ) -> the file name, "" when it could
+   not be written: the game as a new SGF file in cDir ("games"), named by
+   the date and time (20261201-153012.sgf). A program that saves every game
+   so collects them to learn from (tools/gobook sgf, tools/gonet data). */
+FUNCTION GO_GAMESAVE( hGame, cDir, hProps )
+
+   LOCAL cBase, cFile, n := 1
+
+   cDir := hb_defaultValue( cDir, "games" )
+   IF ! Empty( cDir ) .AND. ! Right( cDir, 1 ) $ "/\"
+      cDir += hb_ps()
+   ENDIF
+   IF ! Empty( cDir ) .AND. ! hb_DirExists( cDir )
+      hb_DirBuild( cDir )
+   ENDIF
+   hProps := hb_defaultValue( hProps, { => } )
+   IF ! "DT" $ hProps
+      hProps[ "DT" ] := hb_DToC( Date(), "yyyy-mm-dd" )
+   ENDIF
+   cBase := cDir + DToS( Date() ) + "-" + StrTran( Time(), ":" )
+   cFile := cBase + ".sgf"
+   DO WHILE hb_FileExists( cFile )
+      cFile := cBase + "-" + hb_ntos( ++n ) + ".sgf"
+   ENDDO
+
+RETURN IIF( hb_MemoWrit( cFile, GO_SGFTEXT( hGame, hProps ) ), cFile, "" )
+
 /* the stones that belong to the other color in most playouts */
 FUNCTION GO_DEADSTONES( hGame, nPlayouts )
 

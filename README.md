@@ -95,6 +95,7 @@ a pass. Colors: 1 black, 2 white.
 | `GO_SGFREAD( cText )` | the main line of an SGF game: `{ nSize, nKomi, aMoves, hProps }` |
 | `GO_SGFLOAD( cFile [, @hProps ] )` | a game from an SGF file |
 | `GO_SGFTEXT( h [, hProps ] )`, `GO_SGFSAVE( h, cFile [, hProps ] )` | a game as SGF |
+| `GO_GAMESAVE( h [, cDir, hProps ] )` | the game as a new SGF file in `cDir` (`games`) named by the date and time: a program can keep every game played, to learn from them later |
 | `GO_BOOKADD( h, nWinner [, nMoves ] )` | learns the game's opening |
 | `GO_BOOKMOVES( h )` | `{ { nX, nY, nGames, nWins }, ... }` known in the position |
 | `GO_BOOKLOAD( cFile )`, `GO_BOOKSAVE( cFile )`, `GO_BOOKSIZE()`, `GO_BOOKCLEAR()` | |
