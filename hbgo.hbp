@@ -1,0 +1,13 @@
+# hbgo: the game of Go for Harbour (rules, engine, SGF)
+#   hbmk2 hbgo.hbp            -> lib/<platform>/<compiler>/
+-hblib
+-inc
+-olib/${hb_plat}/${hb_comp}/${hb_name}
+-workdir=obj/${hb_plat}/${hb_comp}
+
+-w3 -es2
+-cflag=-O2{allgcc}
+-cflag=/O2{allmsvc}
+
+gocore.c
+hbgo.prg

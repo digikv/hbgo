@@ -1,0 +1,12 @@
+lib/
+obj/
+*.exe
+*.o
+*.obj
+*.blog
+tests/run*
+tests/match*.txt
+tools/*.book
+*.book
+*.sgf
+!tests/data/*.sgf

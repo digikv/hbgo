@@ -1,0 +1,5 @@
+description=hbgo: the game of Go for Harbour
+
+incpaths=.
+libpaths=lib/${hb_plat}/${hb_comp}
+libs=hbgo
