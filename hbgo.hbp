@@ -10,4 +10,5 @@
 -cflag=/O2{allmsvc}
 
 gocore.c
+gothread.c
 hbgo.prg

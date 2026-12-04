@@ -85,7 +85,8 @@ a pass. Colors: 1 black, 2 white.
 | `GO_BOARD( h )` | N*N characters row by row: `.` `X` (black) `O` (white) |
 | `GO_HISTORY( h )` | `{ { nX, nY }, ... }` |
 | `GO_KOMI( h [, nKomi ] )` | reads / sets komi |
-| `GO_THINK( h, nMillis [, lNew ] )` | `{ nPlayouts, nX, nY, nWinrate, nVisits }` for the player to move; `lNew := .F.` continues the last search (a UI can think in steps) |
+| `GO_THINK( h, nMillis [, lNew ] )` | `{ nPlayouts, nX, nY, nWinrate, nVisits, nThreads }` for the player to move; `lNew := .F.` continues the last search (a UI can think in steps). The tree follows the moves played (`GO_PLAY`): a search with `.F.` after the opponent's move goes on with what was found under it (pondering); a tree half full keeps only that subtree |
+| `GO_SETUP( "threads", n )` | the search in n threads (1; 0 = every processor): a tree a thread (root parallelization), their root counts summed. C threads (`gothread.c`): the program needs no `-mt`. 8 threads on an 8-thread CPU: 4.4x the playouts of one. `GO_SETUP( "cpus" )` = the processors |
 | `GO_OWNER( h, nPlayouts )` | for each point -1 (white) .. 1 (black): who owns it at the end |
 | `GO_DEADSTONES( h [, nPlayouts ] )` | the dead stones, `"x"` in an N*N string |
 | `GO_SCORE( h [, cDead ] )` | area score (Chinese rules) black - white - komi, dead stones removed |

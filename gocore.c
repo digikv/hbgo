@@ -18,13 +18,18 @@
  *   GO_BOARD( hGame )                 -> cBoard (N * N of ".", "X", "O", row by row)
  *   GO_HISTORY( hGame )               -> { { nX, nY }, ... }
  *   GO_KOMI( hGame [, nKomi ] )       -> nOldKomi
- *   GO_THINK( hGame, nMillis [, lNew ] ) -> { nPlayouts, nX, nY, nWinrate, nVisitsBest }
+ *   GO_THINK( hGame, nMillis [, lNew ] ) -> { nPlayouts, nX, nY, nWinrate, nVisitsBest, nThreads }
  *        searches for the player to move; lNew (default .T.) starts a new
- *        search, .F. goes on with the tree (a UI thinks in steps)
+ *        search, .F. goes on with the tree (a UI thinks in steps). The
+ *        tree follows the moves played (GO_PLAY), so a search with .F.
+ *        after the opponent's move goes on with what was found while he
+ *        thought (pondering). With GO_SETUP( "threads", n ) n trees grow in
+ *        n threads (root parallelization); their root counts are summed.
  *   GO_OWNER( hGame, nPlayouts )      -> { n1, ..., nN*N } -1 (white) .. 1 (black)
  *   GO_SCORE( hGame, cDead )          -> nScore: area of black - white - komi,
  *        cDead: N * N, "x" = a dead stone (removed before counting)
- *   GO_SETUP( cOption [, xValue ] )   -> xOldValue; "patterns", "book" (.T.)
+ *   GO_SETUP( cOption [, xValue ] )   -> xOldValue; "patterns", "book" (.T.),
+ *        "threads" (1; 0 = every processor, GO_SETUP( "cpus" ) tells how many)
  *   GO_BOOKADD( hGame, nWinner [, nMoves ] ) -> nCounted  (learn from a game)
  *   GO_BOOKMOVES( hGame )             -> { { nX, nY, nGames, nWins }, ... }
  *   GO_BOOKSAVE( cFile ), GO_BOOKLOAD( cFile ) -> lOk, GO_BOOKSIZE(), GO_BOOKCLEAR()
@@ -45,6 +50,26 @@
 
 #include <string.h>
 #include <math.h>
+
+/* the threads of the search (gothread.c): every thread has its own random
+   numbers, the only state the search changes besides its tree */
+#if defined( _MSC_VER )
+#  define GO_TLS  __declspec( thread )
+#elif defined( __GNUC__ ) || defined( __clang__ )
+#  define GO_TLS  __thread
+#endif
+#if defined( GO_TLS )
+#  define GO_MAXTHREADS  64
+#else
+#  define GO_TLS
+#  define GO_MAXTHREADS  1
+#endif
+
+extern int    go_cpuCount( void );
+extern void * go_threadStart( void ( * fn )( void * ), void * arg );
+extern void   go_threadJoin( void * h );
+extern void   go_lock( void );
+extern void   go_unlock( void );
 
 #define GO_MAXN      19
 #define GO_W         ( GO_MAXN + 2 )
@@ -84,7 +109,7 @@ typedef struct
 
 static int     s_dir[ 4 ];
 static HB_U64  s_zob[ 3 ][ GO_AREA ];
-static HB_U64  s_rnd = 0x9E3779B97F4A7C15ULL;
+static GO_TLS HB_U64 s_rnd = 0x9E3779B97F4A7C15ULL;
 static int     s_init = 0;
 
 static void pat3_init( void );
@@ -932,6 +957,7 @@ static PHB_ITEM    s_polKeep = NULL;
 static int         s_polIn = 0, s_polOut = 0;
 static float       s_polEq = 40.0f;
 static int         s_polDepth = 2;
+static int         s_threads = 1;
 
 /* the probabilities of the moves of b (index y * n + x, pass n * n) in
    out; 0 when there is no policy for this board */
@@ -943,6 +969,16 @@ static int policy_eval( const GOBOARD * b, float * out )
    if( ! s_polFunc || s_polIn != GO_NFEAT * n * n || s_polOut != n * n + 1 )
       return 0;
    go_features( b, 0, f );
+   /* the network keeps its buffers in the model: one thread at a time. The
+      first call (it may reserve them) is the root's, in the main thread */
+   if( s_threads > 1 )
+   {
+      int ok;
+      go_lock();
+      ok = s_polFunc( s_polCtx, f, 1, out ) == s_polOut;
+      go_unlock();
+      return ok;
+   }
    return s_polFunc( s_polCtx, f, 1, out ) == s_polOut;
 }
 
@@ -963,7 +999,7 @@ typedef struct
 #define EXPAND_AT    8
 #define PRIOR_N      10.0f
 
-typedef struct
+typedef struct _GOGAME
 {
    GOBOARD     board;               /* the game's position */
    int         hist[ GO_MAXHIST ];  /* the moves of the game */
@@ -974,6 +1010,7 @@ typedef struct
    int         nNodes;
    int         root;
    long        playouts;
+   struct _GOGAME * aux[ GO_MAXTHREADS ];  /* the trees of the other threads */
 } GOGAME;
 
 static int tree_new_node( GOGAME * g, int move )
@@ -1261,6 +1298,11 @@ static GOGAME * game_new( int n, double komi )
 
 static void game_free( GOGAME * g )
 {
+   int i;
+
+   for( i = 0; i < GO_MAXTHREADS; i++ )
+      if( g->aux[ i ] )
+         game_free( g->aux[ i ] );
    if( g->nodes )
       hb_xfree( g->nodes );
    hb_xfree( g );
@@ -1276,23 +1318,89 @@ static void game_tree_reset( GOGAME * g )
    tree_expand( g, g->root, &g->board, 1, 0 );
 }
 
+/* only the subtree of node ni stays, at the start of a new array (the
+   tree has room again): breadth first, the children of a node together.
+   A copied node keeps the old index of its first child until its turn. */
+static int tree_compact( GOGAME * g, int ni )
+{
+   GONODE * nn = ( GONODE * ) hb_xgrab( sizeof( GONODE ) * GO_MAXNODES );
+   int k, cnt = 1;
+
+   nn[ 0 ] = g->nodes[ ni ];
+   for( k = 0; k < cnt; k++ )
+      if( nn[ k ].first >= 0 )
+      {
+         memcpy( &nn[ cnt ], &g->nodes[ nn[ k ].first ], sizeof( GONODE ) * nn[ k ].nChild );
+         nn[ k ].first = cnt;
+         cnt += nn[ k ].nChild;
+      }
+   hb_xfree( g->nodes );
+   g->nodes = nn;
+   g->nNodes = cnt;
+   return 0;
+}
+
+/* a move played: the tree follows it, the node of the move becomes the
+   root (what was searched under it stays: pondering), else a new tree at
+   the next search. A tree half full keeps only that subtree. */
+static void game_advance( GOGAME * g, int p )
+{
+   int newRoot = -1, i;
+
+   if( g->root >= 0 && g->nodes )
+   {
+      const GONODE * r = &g->nodes[ g->root ];
+      for( i = 0; i < r->nChild; i++ )
+         if( g->nodes[ r->first + i ].move == p )
+         {
+            if( g->nodes[ r->first + i ].first >= 0 )
+               newRoot = r->first + i;
+            break;
+         }
+   }
+   board_play( &g->board, p );
+   g->hist[ g->nHist++ ] = p;
+   g->hhash[ g->nHist ] = g->board.hash;
+   if( newRoot >= 0 && g->nNodes > GO_MAXNODES / 2 )
+      newRoot = tree_compact( g, newRoot );
+   g->root = newRoot;
+   if( newRoot >= 0 )
+      g->playouts = g->nodes[ newRoot ].real;
+}
+
 static int game_play( GOGAME * g, int p )
 {
+   int i;
+
    if( g->nHist >= GO_MAXHIST - 1 || ! board_legal( &g->board, p, g->board.toMove ) )
       return 0;
    if( game_superko( g, &g->board, p ) )
       return 0;
-   board_play( &g->board, p );
-   g->hist[ g->nHist++ ] = p;
-   g->hhash[ g->nHist ] = g->board.hash;
-   g->root = -1;
+   game_advance( g, p );
+   for( i = 0; i < GO_MAXTHREADS; i++ )
+      if( g->aux[ i ] && g->aux[ i ]->root >= 0 )
+         game_advance( g->aux[ i ], p );
    return 1;
+}
+
+/* the trees of the other threads start from the game's position */
+static void game_copy_state( GOGAME * a, const GOGAME * g )
+{
+   a->board = g->board;
+   memcpy( a->hist, g->hist, sizeof( int ) * g->nHist );
+   memcpy( a->hhash, g->hhash, sizeof( HB_U64 ) * ( g->nHist + 1 ) );
+   a->nHist = g->nHist;
+   a->komi = g->komi;
 }
 
 static void game_replay( GOGAME * g, int nMoves )
 {
    int hist[ GO_MAXHIST ], i, n = nMoves;
 
+   g->root = -1;                 /* every tree starts again */
+   for( i = 0; i < GO_MAXTHREADS; i++ )
+      if( g->aux[ i ] )
+         g->aux[ i ]->root = -1;
    memcpy( hist, g->hist, sizeof( int ) * n );
    board_clear( &g->board, g->board.n );
    g->nHist = 0;
@@ -1366,6 +1474,19 @@ HB_FUNC( GO_SETUP )
       if( HB_ISLOG( 2 ) )
          s_useBook = hb_parl( 2 );
    }
+   else if( cOpt && hb_stricmp( cOpt, "threads" ) == 0 )
+   {
+      hb_retni( s_threads );
+      if( HB_ISNUM( 2 ) )
+      {
+         int n = hb_parni( 2 );
+         if( n <= 0 )
+            n = go_cpuCount();
+         s_threads = n < 1 ? 1 : n > GO_MAXTHREADS ? GO_MAXTHREADS : n;
+      }
+   }
+   else if( cOpt && hb_stricmp( cOpt, "cpus" ) == 0 )
+      hb_retni( go_cpuCount() );
    else
       hb_ret();
 }
@@ -1722,6 +1843,36 @@ HB_FUNC( GO_KOMI )
    }
 }
 
+/* the search of one thread: its own tree until tEnd */
+typedef struct
+{
+   GOGAME *   g;
+   HB_MAXUINT tEnd;
+   HB_U64     seed;
+} GOWORK;
+
+static void think_run( GOGAME * g, HB_MAXUINT tEnd )
+{
+   int i;
+
+   if( g->root < 0 || g->nodes[ g->root ].nChild <= 0 )
+      return;
+   do
+   {
+      for( i = 0; i < 64; i++ )
+         tree_simulate( g );
+   }
+   while( hb_dateMilliSeconds() < tEnd );
+}
+
+static void think_thread( void * p )
+{
+   GOWORK * w = ( GOWORK * ) p;
+
+   s_rnd = w->seed;              /* thread-local: its own playouts */
+   think_run( w->g, w->tEnd );
+}
+
 HB_FUNC( GO_THINK )
 {
    GOGAME * g = go_param( 1 );
@@ -1729,48 +1880,112 @@ HB_FUNC( GO_THINK )
    if( g )
    {
       HB_MAXUINT tEnd = hb_dateMilliSeconds() + ( HB_MAXUINT ) hb_parnldef( 2, 1000 );
-      PHB_ITEM a = hb_itemArrayNew( 5 );
-      int i, best = -1;
-      float bv = -1;
+      PHB_ITEM a = hb_itemArrayNew( 6 );
+      int i, k, nAux = s_threads - 1, best = -1, lNew = hb_parldef( 3, HB_TRUE ), nRun = 1;
+      GOWORK work[ GO_MAXTHREADS ];
+      void * th[ GO_MAXTHREADS ];
+      int fresh = g->root < 0 || lNew;
+      long playouts;
+      float bv = -1, sReal[ GO_AREA ], sVis[ GO_AREA ], sWin[ GO_AREA ];
 
-      if( g->root < 0 || hb_parldef( 3, HB_TRUE ) )
+      if( fresh )
          game_tree_reset( g );
-      if( g->nodes[ g->root ].nChild > 0 )
+      /* the other trees: made and reset here, in the main thread (memory,
+         the network's first call); trees no longer used are freed */
+      for( i = 0; i < GO_MAXTHREADS; i++ )
       {
-         do
+         GOGAME * x = g->aux[ i ];
+         if( i < nAux )
          {
-            for( i = 0; i < 64; i++ )
-               tree_simulate( g );
-         }
-         while( hb_dateMilliSeconds() < tEnd );
-         /* the move searched most: real simulations, not the priors (a
-            move the book knows as lost has many prior visits) */
-         for( i = 0; i < g->nodes[ g->root ].nChild; i++ )
-         {
-            GONODE * c = &g->nodes[ g->nodes[ g->root ].first + i ];
-            if( ( float ) c->real > bv )
+            if( ! x )
             {
-               bv = ( float ) c->real;
-               best = g->nodes[ g->root ].first + i;
+               x = g->aux[ i ] = ( GOGAME * ) hb_xgrabz( sizeof( GOGAME ) );
+               x->root = -1;
+            }
+            if( x->root < 0 || fresh )
+            {
+               game_copy_state( x, g );
+               game_tree_reset( x );
             }
          }
+         else if( x )
+         {
+            game_free( x );
+            g->aux[ i ] = NULL;
+         }
       }
-      hb_arraySetNL( a, 1, g->playouts );
-      if( best >= 0 )
+      if( g->nodes[ g->root ].nChild > 0 )
       {
-         GONODE * c = &g->nodes[ best ];
-         int p = c->move;
-         hb_arraySetNI( a, 2, p ? p % GO_W : 0 );
-         hb_arraySetNI( a, 3, p ? p / GO_W : 0 );
-         hb_arraySetND( a, 4, c->visits > 0 ? c->wins / c->visits : 0.5 );
-         hb_arraySetNI( a, 5, c->real );
+         for( i = 0; i < nAux; i++ )
+         {
+            work[ i ].g = g->aux[ i ];
+            work[ i ].tEnd = tEnd;
+            work[ i ].seed = go_rand64() | 1;
+            th[ i ] = go_threadStart( think_thread, &work[ i ] );
+         }
+         think_run( g, tEnd );
+         for( i = 0; i < nAux; i++ )
+            if( th[ i ] )
+            {
+               go_threadJoin( th[ i ] );
+               nRun++;
+            }
       }
       else
+         for( i = 0; i < nAux; i++ )
+            th[ i ] = NULL;
+
+      /* the move searched most in all the trees: real simulations, not the
+         priors (a move the book knows as lost has many prior visits). A
+         root that followed a move was expanded without the superko check */
+      playouts = g->playouts;
+      for( i = 0; i < nAux; i++ )
+         if( th[ i ] )
+            playouts += g->aux[ i ]->playouts;
       {
-         hb_arraySetNI( a, 2, 0 );
-         hb_arraySetNI( a, 3, 0 );
-         hb_arraySetND( a, 4, 0.5 );
-         hb_arraySetNI( a, 5, 0 );
+         memset( sReal, 0, sizeof( sReal ) );
+         memset( sVis, 0, sizeof( sVis ) );
+         memset( sWin, 0, sizeof( sWin ) );
+         for( k = -1; k < nAux; k++ )
+         {
+            GOGAME * t = k < 0 ? g : g->aux[ k ];
+            const GONODE * r;
+            if( k >= 0 && ! th[ k ] )
+               continue;
+            r = &t->nodes[ t->root ];
+            for( i = 0; i < r->nChild; i++ )
+            {
+               const GONODE * c = &t->nodes[ r->first + i ];
+               sReal[ c->move ] += ( float ) c->real;
+               sVis[ c->move ] += c->visits;
+               sWin[ c->move ] += c->wins;
+            }
+         }
+         for( i = 0; i < g->nodes[ g->root ].nChild; i++ )
+         {
+            int mv = g->nodes[ g->nodes[ g->root ].first + i ].move;
+            if( sReal[ mv ] > bv && ! game_superko( g, &g->board, mv ) )
+            {
+               bv = sReal[ mv ];
+               best = mv;
+            }
+         }
+         hb_arraySetNL( a, 1, playouts );
+         if( best >= 0 )
+         {
+            hb_arraySetNI( a, 2, best ? best % GO_W : 0 );
+            hb_arraySetNI( a, 3, best ? best / GO_W : 0 );
+            hb_arraySetND( a, 4, sVis[ best ] > 0 ? sWin[ best ] / sVis[ best ] : 0.5 );
+            hb_arraySetNI( a, 5, ( int ) sReal[ best ] );
+         }
+         else
+         {
+            hb_arraySetNI( a, 2, 0 );
+            hb_arraySetNI( a, 3, 0 );
+            hb_arraySetND( a, 4, 0.5 );
+            hb_arraySetNI( a, 5, 0 );
+         }
+         hb_arraySetNI( a, 6, nRun );
       }
       hb_itemReturnRelease( a );
    }
